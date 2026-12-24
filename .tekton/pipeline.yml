@@ -1,0 +1,93 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: ci-cd-pipeline
+spec:
+  params:
+    - name: repo-url
+      type: string
+      default: https://github.com/bave233/ci-cd-final-project.git
+    - name: branch
+      type: string
+      default: main
+    - name: app-name
+      type: string
+      default: hitcounter
+  workspaces:
+    - name: output
+  tasks:
+    - name: cleanup
+      taskRef:
+        name: cleanup
+      workspaces:
+        - name: source
+          workspace: output
+
+    - name: git-clone
+      runAfter: [cleanup]
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.branch)
+      workspaces:
+        - name: output
+          workspace: output
+
+    - name: flake8
+      runAfter: [git-clone]
+      workspaces:
+        - name: source
+          workspace: output
+      taskSpec:
+        workspaces:
+          - name: source
+        steps:
+          - name: flake8
+            image: python:3.9-slim
+            workingDir: $(workspaces.source.path)
+            script: |
+              #!/bin/bash
+              set -e
+              pip install flake8==4.0.1
+              flake8 service --count --max-complexity=10 --max-line-length=127 --statistics
+
+    - name: nose
+      runAfter: [flake8]
+      taskRef:
+        name: nose
+      params:
+        - name: args
+          value: "-v --with-spec --spec-color"
+      workspaces:
+        - name: source
+          workspace: output
+
+    - name: buildah
+      runAfter: [nose]
+      taskRef:
+        name: buildah
+        kind: ClusterTask
+      params:
+        - name: IMAGE
+          value: image-registry.openshift-image-registry.svc:5000/$(context.pipelineRun.namespace)/$(params.app-name):$(context.pipelineRun.uid)
+      workspaces:
+        - name: source
+          workspace: output
+
+    - name: deploy
+      runAfter: [buildah]
+      taskRef:
+        name: openshift-client
+        kind: ClusterTask
+      params:
+        - name: SCRIPT
+          value: |
+            set -e
+            oc create deployment $(params.app-name) \
+              --image=image-registry.openshift-image-registry.svc:5000/$(context.pipelineRun.namespace)/$(params.app-name):$(context.pipelineRun.uid) \
+              --dry-run=client -o yaml | oc apply -f -
+            oc rollout status deployment/$(params.app-name) --timeout=180s
